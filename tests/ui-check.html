@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>UI flow checks</title>
+    <style>
+      #test-result {
+        position: relative;
+        z-index: 20;
+        margin: 0;
+        padding: 16px;
+        background: #101828;
+        color: #d1fadf;
+      }
+    </style>
+  </head>
+  <body>
+    <pre id="test-result">Running…</pre>
+    <div id="root"></div>
+    <script type="module">
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import { unzipSync } from "/node_modules/fflate/esm/browser.js";
+      import { App } from "/src/App.jsx";
+      import "/src/styles.css";
+
+      const result = document.querySelector("#test-result");
+      const logs = [];
+      const check = (condition, label) => {
+        if (!condition) throw new Error(label);
+        logs.push(`PASS ${label}`);
+      };
+      const waitFor = async (predicate, label, timeout = 60_000) => {
+        const started = performance.now();
+        while (!predicate()) {
+          if (performance.now() - started > timeout)
+            throw new Error(`timeout: ${label}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        logs.push(`PASS ${label}`);
+      };
+      const createSolidPng = async (color) => {
+        const canvas = new OffscreenCanvas(80, 60);
+        const context = canvas.getContext("2d");
+        context.fillStyle = color;
+        context.fillRect(0, 0, 80, 60);
+        return canvas.convertToBlob({ type: "image/png" });
+      };
+      const createLargeJpeg = async () => {
+        const canvas = new OffscreenCanvas(1800, 1200);
+        const context = canvas.getContext("2d");
+        const pixels = context.createImageData(1800, 1200);
+        let seed = 19;
+        for (let index = 0; index < pixels.data.length; index += 4) {
+          seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+          pixels.data[index] = seed & 255;
+          pixels.data[index + 1] = (seed >>> 8) & 255;
+          pixels.data[index + 2] = (seed >>> 16) & 255;
+          pixels.data[index + 3] = 255;
+        }
+        context.putImageData(pixels, 0, 0);
+        return canvas.convertToBlob({ type: "image/jpeg", quality: 1 });
+      };
+
+      const NativeWorker = window.Worker;
+      let workerPosts = 0;
+      window.Worker = class InstrumentedWorker extends NativeWorker {
+        postMessage(...args) {
+          workerPosts += 1;
+          return super.postMessage(...args);
+        }
+      };
+      const root = createRoot(document.querySelector("#root"));
+      const capturedDownloads = [];
+      const originalAnchorClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function captureDownload() {
+        capturedDownloads.push({ name: this.download, href: this.href });
+      };
+
+      try {
+        root.render(React.createElement(App));
+        await waitFor(
+          () => document.querySelector('input[type="file"]'),
+          "file input rendered",
+        );
+        check(
+          !document.querySelector(".table"),
+          "empty state hides file table",
+        );
+        check(!document.querySelector("footer"), "empty state hides footer");
+
+        const [largeJpeg, bluePng, greenPng] = await Promise.all([
+          createLargeJpeg(),
+          createSolidPng("#2469ee"),
+          createSolidPng("#13a36f"),
+        ]);
+        check(largeJpeg.size > 1_000_000, "large UI fixture exceeds target");
+
+        const files = [
+          new File([largeJpeg], "large.jpg", { type: "image/jpeg" }),
+          new File([bluePng], "duplicate.png", { type: "image/png" }),
+          new File([greenPng], "duplicate.png", { type: "image/png" }),
+          new File(["broken"], "broken.jpg", { type: "image/jpeg" }),
+        ];
+        const transfer = new DataTransfer();
+        files.forEach((file) => transfer.items.add(file));
+        const input = document.querySelector('input[type="file"]');
+        Object.defineProperty(input, "files", {
+          configurable: true,
+          value: transfer.files,
+        });
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+
+        await waitFor(
+          () => document.querySelectorAll(".file-row").length === 4,
+          "four files added",
+        );
+        await waitFor(
+          () =>
+            document.querySelectorAll(".success").length === 3 &&
+            document.querySelectorAll(".error").length === 1,
+          "queue completes independently",
+        );
+        check(
+          document.body.textContent.includes("压缩已完成"),
+          "compressed status displayed",
+        );
+        check(
+          document.body.textContent.includes("无需压缩"),
+          "skipped status displayed",
+        );
+        check(
+          document.body.textContent.includes("仅支持静态 JPG、PNG、WebP"),
+          "corrupt-file error displayed",
+        );
+
+        const rows = [...document.querySelectorAll(".file-row")];
+        const largeRow = rows.find((row) =>
+          row.textContent.includes("large.jpg"),
+        );
+        largeRow.querySelector('button[aria-label^="预览 "]').click();
+        await waitFor(
+          () => document.querySelector('[role="dialog"]'),
+          "preview opens",
+        );
+        check(
+          document.querySelectorAll(".compare figure").length === 2,
+          "preview shows both images",
+        );
+        check(
+          !document.body.textContent.includes("下载压缩图"),
+          "preview has no duplicate download action",
+        );
+        document.querySelector('button[aria-label="关闭预览"]').click();
+        await waitFor(
+          () => !document.querySelector('[role="dialog"]'),
+          "preview closes",
+        );
+
+        largeRow.querySelector('button[aria-label^="下载 "]').click();
+        await waitFor(
+          () => capturedDownloads.length === 1,
+          "single download triggered",
+        );
+        check(
+          capturedDownloads[0].name === "large.jpg",
+          "single download preserves filename",
+        );
+
+        const selectAll = document.querySelector(
+          'input[aria-label="全选图片"]',
+        );
+        selectAll.click();
+        await waitFor(
+          () => document.querySelector(".footer-actions button").disabled,
+          "download disabled with no completed selection",
+        );
+        selectAll.click();
+        await waitFor(
+          () => !document.querySelector(".footer-actions button").disabled,
+          "download re-enabled after select all",
+        );
+
+        const batchButton = document.querySelector(".footer-actions button");
+        check(
+          batchButton.textContent.trim() === "下载全部",
+          "batch button label is exact",
+        );
+        batchButton.click();
+        await waitFor(
+          () => capturedDownloads.length === 2,
+          "batch ZIP download triggered",
+        );
+        check(
+          capturedDownloads[1].name === "轻压图.zip",
+          "batch ZIP filename is correct",
+        );
+        const zipBytes = new Uint8Array(
+          await (await fetch(capturedDownloads[1].href)).arrayBuffer(),
+        );
+        const entries = unzipSync(zipBytes);
+        check(
+          Object.keys(entries).length === 3,
+          "ZIP contains completed files only",
+        );
+        check(
+          Boolean(entries["duplicate.png"]),
+          "ZIP keeps first duplicate filename",
+        );
+        check(
+          Boolean(entries["duplicate (2).png"]),
+          "ZIP renames duplicate filename safely",
+        );
+
+        const failedRow = [...document.querySelectorAll(".file-row")].find(
+          (row) => row.textContent.includes("broken.jpg"),
+        );
+        const postsBeforeRetry = workerPosts;
+        failedRow.querySelector('button[aria-label^="重试 "]').click();
+        await waitFor(
+          () => workerPosts === postsBeforeRetry + 1,
+          "retry submits one new worker task",
+        );
+        await waitFor(
+          () => failedRow.querySelector(".error"),
+          "failed item can retry and fail again without blocking",
+        );
+        failedRow.querySelector('button[aria-label^="移除 "]').click();
+        await waitFor(
+          () => document.querySelectorAll(".file-row").length === 3,
+          "failed item removed",
+        );
+
+        document.querySelector(".toolbar-clear").click();
+        await waitFor(
+          () =>
+            !document.querySelector(".table") &&
+            !document.querySelector("footer"),
+          "clear returns to empty state",
+        );
+        check(
+          Boolean(document.querySelector(".upload-empty")),
+          "upload area restored after clear",
+        );
+
+        result.textContent = `${logs.join("\n")}\nALL PASSED`;
+      } catch (error) {
+        result.textContent = `${logs.join("\n")}\nFAIL ${error.stack}`;
+      } finally {
+        HTMLAnchorElement.prototype.click = originalAnchorClick;
+        window.Worker = NativeWorker;
+      }
+    </script>
+  </body>
+</html>

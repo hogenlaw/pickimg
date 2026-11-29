@@ -1,0 +1,32 @@
+.hero-benefits {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  color: #5f6f87;
+  font-size: 14px;
+}
+
+.hero-benefits li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.hero-benefits svg {
+  flex: 0 0 auto;
+  color: #13a36f;
+}
+
+@media (max-width: 560px) {
+  .hero-benefits {
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-top: 10px;
+    font-size: 12px;
+  }
+}

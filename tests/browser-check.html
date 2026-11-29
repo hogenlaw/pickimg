@@ -1,0 +1,123 @@
+<!doctype html><meta charset="utf-8" /><title>Compression checks</title>
+<h1>Compression checks</h1>
+<pre id="result">Running…</pre>
+<script type="module">
+  import { zipSync, unzipSync } from "/node_modules/fflate/esm/browser.js";
+  const logs = [];
+  const check = (v, s) => {
+    if (!v) throw Error(s);
+    logs.push("PASS " + s);
+  };
+  try {
+    const canvas = new OffscreenCanvas(2400, 1600),
+      ctx = canvas.getContext("2d"),
+      pixels = ctx.createImageData(2400, 1600);
+    let seed = 7;
+    for (let p = 0; p < pixels.data.length; p += 4) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      pixels.data[p] = seed & 255;
+      pixels.data[p + 1] = (seed >>> 8) & 255;
+      pixels.data[p + 2] = (seed >>> 16) & 255;
+      pixels.data[p + 3] = p % 8 ? 255 : 80;
+    }
+    ctx.putImageData(pixels, 0, 0);
+    const worker = new Worker("/src/compress.worker.js", { type: "module" });
+    const run = (file) =>
+      new Promise((resolve) => {
+        worker.onmessage = (e) => {
+          if (!e.data.progress) resolve(e.data);
+        };
+        worker.postMessage({ id: 1, file });
+      });
+    const files = {};
+    for (const type of ["image/jpeg", "image/png", "image/webp"]) {
+      const blob = await canvas.convertToBlob({ type, quality: 1 });
+      check(blob.size > 1000000, type + " large fixture");
+      const result = await run(
+        new File([blob], "test." + type.split("/")[1], { type }),
+      );
+      check(
+        !result.error,
+        type + " compression succeeds " + (result.error || ""),
+      );
+      check(result.skipped === false, type + " marked as compressed");
+      check(result.blob.size <= 1000000, type + " within 1,000,000 bytes");
+      check(result.blob.type === type, type + " format preserved");
+      check(
+        Math.abs(result.width / result.height - 1.5) < 0.01,
+        type + " aspect ratio preserved",
+      );
+      const bmp = await createImageBitmap(result.blob);
+      if (type === "image/png") {
+        const c = new OffscreenCanvas(bmp.width, bmp.height),
+          cx = c.getContext("2d");
+        cx.drawImage(bmp, 0, 0);
+        check(
+          cx.getImageData(0, 0, 1, 1).data[3] < 255,
+          "PNG transparency preserved",
+        );
+      }
+      bmp.close();
+      files[type.split("/")[1]] = new Uint8Array(
+        await result.blob.arrayBuffer(),
+      );
+    }
+    const small = new OffscreenCanvas(30, 20),
+      smallCtx = small.getContext("2d");
+    smallCtx.fillStyle = "#2469ee";
+    smallCtx.fillRect(0, 0, 30, 20);
+    const smallBlob = await small.convertToBlob({ type: "image/png" }),
+      smallFile = new File([smallBlob], "small.png", { type: "image/png" }),
+      unchanged = await run(smallFile),
+      originalBytes = new Uint8Array(await smallFile.arrayBuffer()),
+      unchangedBytes = new Uint8Array(await unchanged.blob.arrayBuffer());
+    check(unchanged.skipped === true, "small image marked as skipped");
+    check(unchanged.blob.size === smallBlob.size, "small image size unchanged");
+    check(
+      unchangedBytes.length === originalBytes.length &&
+        unchangedBytes.every((v, i) => v === originalBytes[i]),
+      "small image bytes unchanged",
+    );
+    const bad = await run(
+      new File(["not image"], "broken.jpg", { type: "image/jpeg" }),
+    );
+    check(!!bad.error, "corrupt file rejected");
+    const animatedPng = new Uint8Array([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 97, 99, 84, 76, 0, 0, 0, 0,
+    ]);
+    check(
+      (
+        await run(
+          new File([animatedPng], "animated.png", { type: "image/png" }),
+        )
+      ).error?.includes("动态图片"),
+      "animated PNG rejected explicitly",
+    );
+    const animatedWebp = new Uint8Array([
+      82, 73, 70, 70, 12, 0, 0, 0, 87, 69, 66, 80, 65, 78, 73, 77, 0, 0, 0, 0,
+    ]);
+    check(
+      (
+        await run(
+          new File([animatedWebp], "animated.webp", { type: "image/webp" }),
+        )
+      ).error?.includes("动态图片"),
+      "animated WebP rejected explicitly",
+    );
+    const packed = zipSync(files),
+      unpacked = unzipSync(packed);
+    check(Object.keys(unpacked).length === 3, "ZIP unpacks all formats");
+    for (const [name, bytes] of Object.entries(files))
+      check(
+        unpacked[name].length === bytes.length &&
+          unpacked[name].every((v, i) => v === bytes[i]),
+        "ZIP preserves " + name + " bytes",
+      );
+    worker.terminate();
+    document.querySelector("#result").textContent =
+      logs.join("\n") + "\nALL PASSED";
+  } catch (e) {
+    document.querySelector("#result").textContent =
+      logs.join("\n") + "\nFAIL " + e.stack;
+  }
+</script>
